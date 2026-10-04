@@ -94,6 +94,8 @@ wait_for_tmp_space() {
     local file_type="$1"
     local tmp_root="${TMPDIR:-/tmp}"
     local tmp_prefix="organizer"
+    local max_wait_seconds=1800  # 30 min máximo de espera
+    local waited=0
     
     # Solo controlar para videos
     if [ "$file_type" != "video" ]; then
@@ -114,8 +116,14 @@ wait_for_tmp_space() {
             return 0
         fi
         
+        if [ "$waited" -ge "$max_wait_seconds" ]; then
+            echo "AVISO: /tmp sigue usando ${tmp_usage_mb}MB tras ${waited}s. Superado el límite de espera. Continuando."
+            return 0
+        fi
+        
         echo "ESPERANDO: /tmp está usando ${tmp_usage_mb}MB (límite: ${max_tmp_usage_mb}MB). Esperando 5s..."
         sleep 5
+        waited=$((waited + 5))
     done
 }
 
@@ -367,13 +375,7 @@ process_file() {
     
     if [ -z "$remote_file" ]; then return; fi
     
-    # --- BUFFER LOCAL ---
-    # Crear directorio temporal único para este proceso
-    local TMP_WORK_DIR=$(mktemp -d "${TMPDIR:-/tmp}/organizer-file.XXXXXX")
-    trap 'rm -rf "$TMP_WORK_DIR"' RETURN
-    
     local filename=$(basename "$remote_file")
-    local local_file="$TMP_WORK_DIR/$filename"
     
     # --- FILTRADO DE ARCHIVOS TEMPORALES ---
     case "$filename" in
@@ -383,6 +385,27 @@ process_file() {
             ;;
     esac
 
+    # Determinar tipo de archivo por extensión (no requiere copiar el archivo)
+    ext_lower="${filename##*.}"
+    ext_lower="${ext_lower,,}"
+    file_type=""
+    case "$ext_lower" in
+        jpg|jpeg|gif|png|heic|cr2|crw|nef|orf|raw|dng|arw) file_type="image" ;;
+        mov|3gp|avi|mkv|mp4|mpg|mpeg|wmv|flv|webm|m4v|mts) file_type="video" ;;
+        *) echo "OMITIENDO: Archivo no reconocido '$filename'"; return ;;
+    esac
+    
+    # Esperar si /tmp está lleno (solo videos) ANTES de copiar,
+    # para no contar el archivo entrante contra sí mismo.
+    wait_for_tmp_space "$file_type"
+    
+    # --- BUFFER LOCAL ---
+    # Crear directorio temporal único para este proceso
+    local TMP_WORK_DIR=$(mktemp -d "${TMPDIR:-/tmp}/organizer-file.XXXXXX")
+    trap 'rm -rf "$TMP_WORK_DIR"' RETURN
+    
+    local local_file="$TMP_WORK_DIR/$filename"
+    
     # Copiar archivo remoto a local
     if ! cp --preserve=timestamps "$remote_file" "$local_file"; then
         echo "ERROR: Falló la descarga de '$remote_file'. Saltando."
@@ -391,19 +414,6 @@ process_file() {
     
     # Usar el archivo LOCAL para todo el procesamiento
     local file="$local_file"
-    
-    # Optimización: usar bash 4.0+ lowercase en lugar de tr
-    ext_lower="${filename##*.}"
-    ext_lower="${ext_lower,,}"
-    file_type=""
-    case "$ext_lower" in
-        jpg|jpeg|gif|png|heic|cr2|crw|nef|orf|raw|dng|arw) file_type="image" ;;
-        mov|3gp|avi|mkv|mp4|mpg|mpeg|wmv|flv|webm|m4v|mts) file_type="video" ;;
-        *) echo "OMITIENDO: Archivo no reconocido '$file'"; return ;;
-    esac
-    
-    # Esperar si /tmp está lleno (solo para videos)
-    wait_for_tmp_space "$file_type"
     
     file_date=$(get_file_date "$file")
     if [ -z "$file_date" ]; then echo "ERROR: No se pudo determinar la fecha para '$file'. Omitiendo."; return; fi
