@@ -313,7 +313,7 @@ process_video() {
     local ext="${file##*.}"
     local base_name_raw; base_name_raw=$(basename "$file" ."$ext")
     local base_name_sanitized=${base_name_raw// /_}
-    
+
     echo "INICIANDO conversión de video (PID $$): $(basename "$file")"
     local TMP_DIR; TMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/organizer-video.XXXXXX")
     trap 'rm -rf "$TMP_DIR"' RETURN
@@ -321,47 +321,131 @@ process_video() {
     local ffmpeg_log="$TMP_DIR/ffmpeg.log"
     local success=0
 
+    # ---------------------------------------------------------------
+    # 1) Detectar si la fuente es HDR (HLG o HDR10/PQ) mirando el color_transfer.
+    #    SMDR (bt709/gamma) o sin etiquetar -> se convierte en normal.
+    # ---------------------------------------------------------------
+    local color_transfer
+    color_transfer=$(ffprobe -v error -select_streams v:0 \
+        -show_entries stream=color_transfer -of default=noprint_wrappers=1:nokey=1 "$file" 2>/dev/null | head -1 | tr -d ',\r; \t')
+    local IS_HDR=0
+    case "$color_transfer" in
+        smpte2084|arib-std-b67)
+            IS_HDR=1
+            ;;
+    esac
+    echo "INFO: color_transfer='$color_transfer' -> HDR=$IS_HDR"
+
+    # ---------------------------------------------------------------
+    # 2) Comprobar si la fuente tiene audio (para normalizarlo y
+    #    codificarlo en AAC únicamente cuando exista).
+    # ---------------------------------------------------------------
+    local has_audio
+    has_audio=$(ffprobe -v error -select_streams a -show_entries stream=index -of default=noprint_wrappers=1:nokey=1 "$file" 2>/dev/null | head -1 | tr -d ',\r; \t')
+    echo "INFO: tiene_audio=$([ -n "$has_audio" ] && echo si || echo no)"
+
+    # ---------------------------------------------------------------
+    # 3) Normalización de audio EBU R128 a -14 LUFS (2 pasadas).
+    #    Pasada 1: medir. La pasada 2 (dentro del encode) alimenta los
+    #    valores medidos para que NO distorsione (limita el true-peak).
+    # ---------------------------------------------------------------
+    local loudnorm_args="loudnorm=I=-14:TP=-1.5:LRA=11"
+    if [ -n "$has_audio" ]; then
+        local m mi mt ml mth of
+        m=$(ffmpeg -hide_banner -nostats -i "$file" -vn -map_metadata -1 \
+            -af loudnorm=I=-14:TP=-1.5:LRA=11:print_format=json -f null - 2>&1 | sed -n '/^{/,/^}/p')
+        mi=$(printf '%s' "$m" | grep -oE '"input_i" *: *"[^"]*"'       | sed -E 's/.*: *"([^"]*)".*/\1/')
+        mt=$(printf '%s' "$m" | grep -oE '"input_tp" *: *"[^"]*"'      | sed -E 's/.*: *"([^"]*)".*/\1/')
+        ml=$(printf '%s' "$m" | grep -oE '"input_lra" *: *"[^"]*"'     | sed -E 's/.*: *"([^"]*)".*/\1/')
+        mth=$(printf '%s' "$m" | grep -oE '"input_thresh" *: *"[^"]*"' | sed -E 's/.*: *"([^"]*)".*/\1/')
+        of=$(printf '%s' "$m" | grep -oE '"target_offset" *: *"[^"]*"' | sed -E 's/.*: *"([^"]*)".*/\1/')
+        if [ -n "$mi" ] && [ -n "$mt" ]; then
+            loudnorm_args="$loudnorm_args:measured_I=$mi:measured_TP=$mt:measured_LRA=$ml:measured_thresh=$mth:offset=$of:linear=true"
+        else
+            echo "AVISO: No se pudo medir la sonoridad; se usará normalización de una sola pasada."
+        fi
+    fi
+
+    # ---------------------------------------------------------------
+    # 4) Filtro de vídeo: tope 1080p (cualquier orientación) +,
+    #    si es HDR, tone-mapping a SDR BT.709 con libplacebo.
+    # ---------------------------------------------------------------
+    local vf="scale=1920:1920:force_original_aspect_ratio=decrease:flags=lanczos"
+    if [ "$IS_HDR" -eq 1 ]; then
+        vf="$vf,libplacebo=tonemapping=hable:colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv:format=yuv420p"
+    fi
+
+    # ---------------------------------------------------------------
+    # 5) Comando estándar: H.264 CRF28 (medium, 8-bit), audio AAC
+    #    normalizado a -14 LUFS, +faststart, etiquetas BT.709 siempre.
+    # ---------------------------------------------------------------
+    local -a audio_opts=()
+    if [ -n "$has_audio" ]; then
+        audio_opts=( -af "$loudnorm_args" -ar 48000 -c:a aac -b:a 128k )
+    fi
     local -a ffmpeg_cmd_cpu=(
-        ffmpeg -nostdin -i "$file" \
-        -vf "scale=-2:1080" -c:v libx264 -crf 24 -preset veryfast \
-        -c:a aac -b:a 128k -map_metadata 0 -movflags +faststart -y "$output_file_temp"
+        ffmpeg -nostdin -hide_banner -i "$file" -map 0:v:0 -map '0:a:0?' -map_metadata 0 \
+        -vf "$vf" -c:v libx264 -crf 28 -preset medium -profile:v high -pix_fmt yuv420p \
+        -color_primaries bt709 -color_trc bt709 -colorspace bt709 \
+        -threads "$num_threads" \
+        "${audio_opts[@]}" -movflags +faststart -y "$output_file_temp"
     )
 
-    local -a ffmpeg_cmd_gpu=(
-        ffmpeg -nostdin -vaapi_device /dev/dri/renderD128 -i "$file" \
-        -vf "scale=-2:1080,format=nv12,hwupload" -c:v h264_vaapi -qp 28 \
-        -c:a aac -b:a 128k -map_metadata 0 -movflags +faststart -y "$output_file_temp"
-    )
-
-    if [ "$USE_GPU" -eq 1 ]; then
-        if "${ffmpeg_cmd_gpu[@]}" &> "$ffmpeg_log"; then
-            success=1
-        else
-            echo "AVISO: Falló la conversión con GPU para '$(basename "$file")'. Reintentando con CPU."
-            cat "$ffmpeg_log"
-        fi
+    echo "INFO: Ejecutando conversión estándar (HDR=$IS_HDR)..."
+    if "${ffmpeg_cmd_cpu[@]}" &> "$ffmpeg_log"; then
+        success=1
+    else
+        echo "AVISO: Falló la conversión completa para '$(basename "$file")'. Log:"
+        cat "$ffmpeg_log"
     fi
 
+    # ---------------------------------------------------------------
+    # 6) FALLBACK ESTÁNDAR SIEMPRE: si el camino completo falla (p. ej.
+    #    libplacebo no disponible, audio raro, etc.), se intenta una
+    #    conversión SDR básica (sin tonemap, audio directo) para no
+    #    dejar el video sin convertir.
+    # ---------------------------------------------------------------
     if [ "$success" -eq 0 ]; then
-        if "${ffmpeg_cmd_cpu[@]}" &> "$ffmpeg_log"; then
+        echo "AVISO: Aplicando fallback estándar (SDR, sin normalizar) para '$(basename "$file")'."
+        local -a fallback_audio_opts=()
+        if [ -n "$has_audio" ]; then fallback_audio_opts=( -c:a aac -b:a 128k ); fi
+        local -a ffmpeg_cmd_fallback=(
+            ffmpeg -nostdin -hide_banner -i "$file" -map 0:v:0 -map '0:a:0?' -map_metadata 0 \
+            -vf "scale=1920:1920:force_original_aspect_ratio=decrease:flags=lanczos" \
+            -c:v libx264 -crf 28 -preset medium -profile:v high -pix_fmt yuv420p \
+            -color_primaries bt709 -color_trc bt709 -colorspace bt709 \
+            -threads "$num_threads" \
+            "${fallback_audio_opts[@]}" -movflags +faststart -y "$output_file_temp"
+        )
+        if "${ffmpeg_cmd_fallback[@]}" &> "$ffmpeg_log"; then
             success=1
         else
-            echo "ERROR: ffmpeg falló al convertir '$(basename "$file")'. Log de ffmpeg:";
+            echo "ERROR: ffmpeg falló también en modo básico para '$(basename "$file")'. Log:"
             cat "$ffmpeg_log"
         fi
     fi
 
+    # ---------------------------------------------------------------
+    # 7) Validar el MP4 generado antes de moverlo; si no es legible,
+    #    se conserva el original.
+    # ---------------------------------------------------------------
     if [ "$success" -eq 1 ]; then
-        echo "  -> Conversión de '$(basename "$file")' exitosa."
-        
-        # Mover video convertido (usando smart_move por seguridad, aunque el nombre suele ser nuevo)
-        local final_filename="${base_name_sanitized}_H264.mp4"
-        smart_move "$output_file_temp" "$dest_path" "$final_filename"
-        
-        # Mover original a originales (usando smart_move para evitar duplicados innecesarios)
-        local original_filename_raw=$(basename "$file")
-        local original_filename_sanitized=${original_filename_raw// /_}
-        smart_move "$file" "$originals_dir" "$original_filename_sanitized"
+        if ffprobe -v error -i "$output_file_temp" >/dev/null 2>&1; then
+            echo "  -> Conversión de '$(basename "$file")' exitosa."
+
+            # Mover video convertido (usando smart_move por seguridad)
+            local final_filename="${base_name_sanitized}_H264.mp4"
+            smart_move "$output_file_temp" "$dest_path" "$final_filename"
+
+            # Mover original a originales (usando smart_move para evitar duplicados)
+            local original_filename_raw=$(basename "$file")
+            local original_filename_sanitized=${original_filename_raw// /_}
+            smart_move "$file" "$originals_dir" "$original_filename_sanitized"
+        else
+            echo "ERROR: El MP4 generado no es legible. Se conserva el original."
+            rm -f "$output_file_temp"
+            return 1
+        fi
     else
         echo "ERROR: Falló la conversión de '$(basename "$file")'. El original se dejará en su sitio."
         return 1
@@ -377,10 +461,10 @@ process_file() {
     
     local filename=$(basename "$remote_file")
     
-    # --- FILTRADO DE ARCHIVOS TEMPORALES ---
+    # --- FILTRADO DE ARCHIVOS TEMPORALES / A MEDIO SUBIR ---
     case "$filename" in
-        *.tacitpart|*.tmp|*.part)
-            echo "OMITIENDO: Archivo temporal detectado '$filename'"
+        *.tacitpart|*.tmp|*.part|.pending-*|.processing-*|.partial-*|*.pending-*)
+            echo "OMITIENDO: Archivo temporal/parcial detectado '$filename'"
             return
             ;;
     esac
