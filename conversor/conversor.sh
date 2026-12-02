@@ -59,7 +59,12 @@ if ! [[ "$CALIDAD_FOTO" =~ ^[0-9]+$ ]] || [ "$CALIDAD_FOTO" -lt 70 ] || [ "$CALI
     echo "ERROR: --calidad-foto debe ser un número entre 70 y 95 (recibido: '$CALIDAD_FOTO')"; exit 1
 fi
 [ "$DO_VIDEO" -eq 0 ] && [ "$DO_FOTOS" -eq 0 ] && { echo "ERROR: indica al menos --video o --fotos"; usage; }
-[ -d "$ORIGEN" ] || { echo "ERROR: el origen no existe o no es un directorio: $ORIGEN"; exit 1; }
+if [ ! -d "$ORIGEN" ]; then
+    hint=""
+    case "$ORIGEN" in *\\*) hint=" — ojo: la ruta contiene '\\'; si venía de p.ej. 'Google\ Fotos', quita las barras invertidas dentro de las comillas." ;; esac
+    echo "ERROR: el origen no existe o no es un directorio: $ORIGEN$hint"
+    exit 1
+fi
 
 mkdir -p "$DESTINO"
 LOG="$DESTINO/.conversor.log"
