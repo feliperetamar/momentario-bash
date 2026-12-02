@@ -370,7 +370,7 @@ process_video() {
     # 4) Filtro de vídeo: tope 1080p (cualquier orientación) +,
     #    si es HDR, tone-mapping a SDR BT.709 con libplacebo.
     # ---------------------------------------------------------------
-    local vf="scale=1920:1920:force_original_aspect_ratio=decrease:flags=lanczos"
+    local vf="scale=min(iw\,1920):min(ih\,1920):force_original_aspect_ratio=decrease:flags=lanczos"
     if [ "$IS_HDR" -eq 1 ]; then
         vf="$vf,libplacebo=tonemapping=hable:colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv:format=yuv420p"
     fi
@@ -411,7 +411,7 @@ process_video() {
         if [ -n "$has_audio" ]; then fallback_audio_opts=( -c:a aac -b:a 128k ); fi
         local -a ffmpeg_cmd_fallback=(
             ffmpeg -nostdin -hide_banner -i "$file" -map 0:v:0 -map '0:a:0?' -map_metadata 0 \
-            -vf "scale=1920:1920:force_original_aspect_ratio=decrease:flags=lanczos" \
+            -vf "scale=min(iw\,1920):min(ih\,1920):force_original_aspect_ratio=decrease:flags=lanczos" \
             -c:v libx264 -crf 28 -preset medium -profile:v high -pix_fmt yuv420p \
             -color_primaries bt709 -color_trc bt709 -colorspace bt709 \
             -threads "$num_threads" \

@@ -221,7 +221,7 @@ convert_video() { # $1=origen  -> imprime ruta salida ("" si falla)
         [ -n "$mi" ] && [ -n "$mt" ] && loud="$loud:measured_I=$mi:measured_TP=$mt:measured_LRA=$ml:measured_thresh=$mth:offset=$of:linear=true"
     fi
 
-    local vf="scale=1920:1920:force_original_aspect_ratio=decrease:flags=lanczos"
+    local vf="scale=min(iw\,1920):min(ih\,1920):force_original_aspect_ratio=decrease:flags=lanczos"
     [ "$IS_HDR" -eq 1 ] && vf="$vf,libplacebo=tonemapping=hable:colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv:format=yuv420p"
 
     local -a aopts=()
@@ -239,8 +239,20 @@ convert_video() { # $1=origen  -> imprime ruta salida ("" si falla)
         echo "[$(date '+%Y-%m-%d %H:%M:%S')] ERROR: vídeo '$tmp_out' no válido" >> "$LOG"
         return 1
     fi
-    mv -f "$tmp_out" "$out"
-    echo "$out"
+    # Garantía: si el convertido NO es más pequeño, se conserva el original tal cual
+    local ob nb
+    ob=$(stat -c %s "$f"); nb=$(stat -c %s "$tmp_out")
+    if [ "$nb" -lt "$ob" ]; then
+        mv -f "$tmp_out" "$out"
+        echo "$out"
+    else
+        rm -f "$tmp_out"
+        echo "[$(date '+%Y-%m-%d %H:%M:%S')] sin mejora en $(basename "$f") ($ob -> $nb bytes): se copia el original sin recodificar." >> "$LOG"
+        local out2
+        out2=$(output_path "$f" "$(basename "$f")")
+        cp -p "$f" "$out2"
+        echo "$out2"
+    fi
 }
 
 # ---------------------------------------------------------------------------
