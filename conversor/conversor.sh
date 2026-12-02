@@ -240,20 +240,32 @@ convert_foto() { # $1=origen  -> imprime ruta salida ("" si falla)
     local work; work=$(mktemp -d); trap 'rm -rf "$work"' RETURN
     local ppm="$work/in.ppm" tmp="$work/out.jpg" rc=0
 
+    local enc_ok=0
+    # 1) jpegli (contenedor o binario)
     if [ "$ENC" = "podman" ] || [ "$ENC" = "host" ]; then
-        djpeg -ppm "$f" > "$ppm" 2>/dev/null || return 1
-        if [ "$ENC" = "host" ]; then
-            cjpegli --quality "$CALIDAD_FOTO" "$ppm" "$tmp" >/dev/null 2>&1 || rc=1
-        else
-            podman run --rm --user root -v "$work:/m" "$JXL_IMG" \
-                cjpegli --quality "$CALIDAD_FOTO" /m/in.ppm /m/out.jpg >/dev/null 2>&1 || rc=1
+        if djpeg -ppm "$f" > "$ppm" 2>/dev/null; then
+            if [ "$ENC" = "host" ]; then
+                cjpegli --quality "$CALIDAD_FOTO" "$ppm" "$tmp" >/dev/null 2>&1 && enc_ok=1
+            else
+                podman run --rm --user root -v "$work:/m:Z" "$JXL_IMG" \
+                    cjpegli --quality "$CALIDAD_FOTO" /m/in.ppm /m/out.jpg >/dev/null 2>&1 && enc_ok=1
+            fi
+            [ -s "$tmp" ] || enc_ok=0
         fi
-        [ -s "$tmp" ] || rc=1
-    else
-        djpeg -ppm "$f" 2>/dev/null | cjpeg -quality "$CALIDAD_FOTO" -optimize > "$tmp" 2>/dev/null || rc=1
-        [ -s "$tmp" ] || rc=1
     fi
-    [ "$rc" -ne 0 ] && { echo "[$(date '+%Y-%m-%d %H:%M:%S')] ERROR codificando foto $(basename "$f")" >> "$LOG"; return 1; }
+    # 2) fallback libjpeg-turbo (cjpeg)
+    if [ "$enc_ok" -eq 0 ] && command -v cjpeg >/dev/null 2>&1; then
+        djpeg -ppm "$f" 2>/dev/null | cjpeg -quality "$CALIDAD_FOTO" -optimize > "$tmp" 2>/dev/null \
+            && [ -s "$tmp" ] && enc_ok=1
+    fi
+    # 3) fallback ffmpeg (siempre disponible; se usa si no hay jpegli ni cjpeg)
+    if [ "$enc_ok" -eq 0 ]; then
+        local qv=3; [ "$CALIDAD_FOTO" -ge 92 ] && qv=2
+        [ "$CALIDAD_FOTO" -le 84 ] && qv=4; [ "$CALIDAD_FOTO" -le 76 ] && qv=5
+        ffmpeg -hide_banner -loglevel error -nostdin -i "$f" -q:v "$qv" -y "$tmp" 2>/dev/null \
+            && [ -s "$tmp" ] && enc_ok=1
+    fi
+    [ "$enc_ok" -eq 0 ] && { echo "[$(date '+%Y-%m-%d %H:%M:%S')] ERROR codificando foto $(basename "$f") (sin jpegli ni cjpeg ni ffmpeg)" >> "$LOG"; return 1; }
 
     copy_meta_foto "$f" "$tmp"
     # validar: legible + dimensiones no cambian
