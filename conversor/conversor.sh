@@ -103,6 +103,7 @@ use_jpegli_cmd() { # imprime "host" o "podman", o fallback
 ENC=$(use_jpegli_cmd)
 [ "$ENC" = "none" ] && { log "AVISO: sin cjpegli (ni contenedor); usaré libjpeg-turbo (cjpeg)."; }
 log "inicio: video=$DO_VIDEO fotos=$DO_FOTOS calidad_foto=$CALIDAD_FOTO mes=$MES borrar=$BORRAR encoder=$ENC"
+log "herramientas: exiftool=$([ -x "$(command -v exiftool)" ] && echo si || echo NO) djpeg=$([ -x "$(command -v djpeg)" ] && echo si || echo NO) cjpeg=$([ -x "$(command -v cjpeg)" ] && echo si || echo NO) cjpegli=$([ -x "$(command -v cjpegli)" ] && echo si || echo NO) podman=$([ -x "$(command -v podman)" ] && echo si || echo NO) imagen_jpegli=$(podman image exists "$JXL_IMG" 2>/dev/null && echo si || echo NO)"
 
 # ---------------------------------------------------------------------------
 # Utilidades
@@ -168,10 +169,22 @@ output_path() { # $1=origen_abs $2=nombre_salida  -> imprime ruta destino
     echo "$d/$(unique_name "$d" "$name")"
 }
 
-# Copia de metadatos completa (fotos): todos + orientación + fechas
+# Copia de metadatos completa (fotos): todos + orientación + fechas. Opcional (si falta exiftool se omite).
 copy_meta_foto() { # $1=origen $2=destino
+    command -v exiftool >/dev/null 2>&1 || return 0
     exiftool -overwrite_original -q -TagsFromFile "$1" -all:all \
         -Orientation -DateTimeOriginal -CreateDate "$2" >/dev/null 2>&1
+}
+
+# Dimensiones "WxH" de un fichero (ffprobe primero; exiftool como alternativo)
+dims_of() { # $1=fichero
+    local d
+    d=$(ffprobe -v error -select_streams v:0 -show_entries stream=width,height \
+        -of csv=p=0 "$1" 2>/dev/null | head -1)
+    if [ -z "$d" ] && command -v exiftool >/dev/null 2>&1; then
+        d=$(exiftool -s3 -ImageWidth -ImageHeight "$1" 2>/dev/null | tr '\n' 'x' | sed 's/x$//')
+    fi
+    echo "$d"
 }
 
 # ---------------------------------------------------------------------------
@@ -268,11 +281,11 @@ convert_foto() { # $1=origen  -> imprime ruta salida ("" si falla)
     [ "$enc_ok" -eq 0 ] && { echo "[$(date '+%Y-%m-%d %H:%M:%S')] ERROR codificando foto $(basename "$f") (sin jpegli ni cjpeg ni ffmpeg)" >> "$LOG"; return 1; }
 
     copy_meta_foto "$f" "$tmp"
-    # validar: legible + dimensiones no cambian
-    local w h
-    read -r w h <<< "$(exiftool -s3 -ImageWidth -ImageHeight "$tmp" 2>/dev/null | tr '\n' ' ')"
-    if [ -z "$w" ] || [ -z "$h" ] || ! exiftool -s3 -ImageWidth "$f" >/dev/null 2>&1; then
-        echo "[$(date '+%Y-%m-%d %H:%M:%S')] ERROR: foto '$(basename "$f")' no válida tras codificar" >> "$LOG"
+    # validar: legible + dimensiones no cambian (ffprobe/exiftool)
+    local fdim tdim
+    fdim=$(dims_of "$f"); tdim=$(dims_of "$tmp")
+    if [ -z "$tdim" ] || [ "$fdim" != "$tdim" ]; then
+        echo "[$(date '+%Y-%m-%d %H:%M:%S')] ERROR: foto '$(basename "$f")' no válida o resolución cambiada ($fdim != $tdim)" >> "$LOG"
         return 1
     fi
     mv -f "$tmp" "$out"
