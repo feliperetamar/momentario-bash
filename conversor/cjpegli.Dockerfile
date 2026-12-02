@@ -1,0 +1,32 @@
+# ---------------------------------------------------------------
+# jpegli contenerizado: compila cjpegli (libjxl) en Debian bookworm
+# Uso posterior:
+#   podman build -t local/cjpegli /tmp/opencode/jxl-build
+#   podman run --rm -v SRCDIR:/w/i:ro -v OUTDIR:/w/o -w /w local/cjpegli \
+#          cjpegli --quality 85 /w/i/in.jpg /w/o/out.jpg
+# ---------------------------------------------------------------
+FROM debian:bookworm-slim
+
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y \
+      build-essential cmake ninja-build git pkg-config \
+      libbrotli-dev liblcms2-dev zlib1g-dev libpng-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+# libjxl (incluye el encoder jpegli/cjpegli); submodules para highway/brotli
+WORKDIR /opt
+RUN git clone --depth 1 --branch v0.11.1 --recursive \
+      https://github.com/libjxl/libjxl.git
+
+RUN cmake -S libjxl -B build -G Ninja \
+      -DCMAKE_BUILD_TYPE=Release \
+      -DJPEGXL_ENABLE_TOOLS=ON \
+      -DJPEGXL_ENABLE_JPEGLI=ON \
+      -DJPEGXL_ENABLE_EXAMPLES=OFF \
+      -DJPEGXL_ENABLE_MANPAGES=OFF \
+      -DBUILD_TESTING=OFF \
+      -DJPEGXL_ENABLE_SJPEG=OFF \
+      -DJPEGXL_FORCE_SYSTEM_HWY=OFF \
+    && cmake --build build --target cjpegli -j2 \
+    && install -m 755 build/tools/cjpegli /usr/local/bin/cjpegli
+
+CMD ["cjpegli"]
