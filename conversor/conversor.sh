@@ -137,6 +137,15 @@ get_file_date() { # $1=fichero  -> imprime "YYYY MM"
             y=${BASH_REMATCH[3]}; m=${BASH_REMATCH[2]}                 # dd-mm-yyyy
         fi
     fi
+    # 4) sidecar de Google Photos (photoTakenTime) — fecha real de captura
+    #    para ficheros sin metadatos (mtime de descarga != fecha de la foto).
+    if [ -z "$y" ]; then
+        local ep; ep=$(json_gp_meta "$f" | awk '{print $1}')
+        if [ -n "$ep" ] && [ "$ep" -gt 0 ] 2>/dev/null; then
+            y=$(date -d "@$ep" '+%Y' 2>/dev/null)
+            m=$(date -d "@$ep" '+%m' 2>/dev/null)
+        fi
+    fi
     # Sanidad
     if [ -n "$y" ] && [ "$m" -ge 1 ] 2>/dev/null && [ "$m" -le 12 ] 2>/dev/null && [ "$y" -ge 1970 ] 2>/dev/null; then
         printf "%s %s" "$y" "$m"
@@ -187,6 +196,58 @@ dims_of() { # $1=fichero
     echo "$d"
 }
 
+# Ejecuta exiftool DENTRO del contenedor sobre un fichero del host.
+# $1=fichero del host; resto de argumentos van a exiftool.
+# Monta el directorio del fichero en /m y opera sobre su basename.
+exif_in() { # $1=fichero [args...]
+    [ -n "$ENC" ] || return 1
+    local target="$1"; shift
+    local dir base
+    dir=$(dirname "$target"); base=$(basename "$target")
+    podman run --rm --user root -v "$dir:/m:Z" "$JXL_IMG" exiftool "$@" "/m/$base" 2>/dev/null
+}
+
+# Lee el sidecar de Google Photos (<fichero>.supplemental-metadata.json).
+# Devuelve "epoch lat lon alt" (lat/lon solo si no son 0). "" si no hay sidecar.
+json_gp_meta() { # $1=fichero
+    local f="$1" j dir base
+    j="$f.supplemental-metadata.json"
+    [ -f "$j" ] || return 0
+    dir=$(dirname "$j"); base=$(basename "$j")
+    [ -n "$ENC" ] || return 0
+    podman run --rm --user root -v "$j:/m/$base:Z" "$JXL_IMG" sh -c \
+        "jq -r '[.photoTakenTime.timestamp // empty] + (if (.geoData.latitude? // 0) != 0 and (.geoData.longitude? // 0) != 0 then [(.geoData.latitude|tostring),(.geoData.longitude|tostring),(.geoData.altitude? // 0|tostring)] else [] end) | @tsv' /m/$base" 2>/dev/null
+}
+
+# Incrusta fecha captura y GPS en un fichero de destino (foto o vídeo)
+# SOLO para rellenar huecos: si el destino ya tiene el campo, no lo toca.
+# $1=destino $2=epoch $3=lat $4=lon $5=alt
+embed_meta() { # $1=destino $2=epoch $3=lat $4=lon $5=alt
+    local dest="$1" epoch="${2:-}" lat="${3:-}" lon="${4:-}" alt="${5:-}"
+    [ -n "$ENC" ] || return 0
+    [ -f "$dest" ] && [ -n "$epoch" ] || return 0
+    local args=() v
+    # fecha captura si falta
+    v=$(exif_in "$dest" -s3 -DateTimeOriginal -CreateDate | head -1)
+    if [ -z "$(echo "$v" | tr -d '[:space:]')" ]; then
+        local iso; iso=$(date -d "@$epoch" '+%Y:%m:%d %H:%M:%S' 2>/dev/null)
+        [ -n "$iso" ] && args+=( -DateTimeOriginal="$iso" -CreateDate="$iso" -ModifyDate="$iso" )
+    fi
+    # GPS si falta y hay datos no nulos
+    if [ -n "$lat" ] && [ -n "$lon" ] && [ "$lat" != "0.0" ] && [ "$lon" != "0.0" ]; then
+        local gps; gps=$(exif_in "$dest" -s3 -Composite:GPSLatitude | head -1 | tr -d '[:space:]')
+        if [ -z "$gps" ]; then
+            local latref=N lonref=E
+            [[ "$lat" == -* ]] && { latref=S; lat=${lat#-}; }
+            [[ "$lon" == -* ]] && { lonref=W; lon=${lon#-}; }
+            args+=( -GPSLatitude="$lat" -GPSLatitudeRef="$latref"
+                    -GPSLongitude="$lon" -GPSLongitudeRef="$lonref" )
+            [ -n "$alt" ] && [ "$alt" != "0.0" ] && args+=( -GPSAltitude="$alt" )
+        fi
+    fi
+    [ "${#args[@]}" -gt 0 ] && { exif_in "$dest" -overwrite_original -P "${args[@]}"; } >/dev/null 2>&1
+}
+
 # ---------------------------------------------------------------------------
 # Conversión de vídeo (H.264 CRF28, HDR->SDR, -.14 LUFS AAC)
 # ---------------------------------------------------------------------------
@@ -197,6 +258,7 @@ convert_video() { # $1=origen  -> imprime ruta salida ("" si falla)
     local out; out=$(output_path "$f" "$name")
     local tmp work; work=$(mktemp -d); trap 'rm -rf "$work"' RETURN
     local tmp_out="$work/${base}_H264.mp4"
+    local gp; gp=$(json_gp_meta "$f")   # "epoch lat lon alt" del sidecar ("" si no hay)
 
     # HDR?
     local ct; ct=$(ffprobe -v error -select_streams v:0 -show_entries stream=color_transfer \
@@ -247,6 +309,7 @@ convert_video() { # $1=origen  -> imprime ruta salida ("" si falla)
     ob=$(stat -c %s "$f"); nb=$(stat -c %s "$tmp_out")
     if [ "$nb" -lt "$ob" ]; then
         mv -f "$tmp_out" "$out"
+        embed_meta "$out" $gp
         echo "$out"
     else
         rm -f "$tmp_out"
@@ -254,6 +317,7 @@ convert_video() { # $1=origen  -> imprime ruta salida ("" si falla)
         local out2
         out2=$(output_path "$f" "$(basename "$f")")
         cp -p "$f" "$out2"
+        embed_meta "$out2" $gp
         echo "$out2"
     fi
 }
@@ -265,6 +329,7 @@ convert_foto() { # $1=origen  -> imprime ruta salida ("" si falla)
     local f="$1" base out
     base=$(basename "$f"); base="${base%.*}"   # nombre sin extensión
     out=$(output_path "$f" "$base.jpg")
+    local gp; gp=$(json_gp_meta "$f")   # "epoch lat lon alt" del sidecar ("" si no hay)
     local work; work=$(mktemp -d); trap 'rm -rf "$work"' RETURN
     local ppm="$work/in.ppm" tmp="$work/out.jpg" rc=0
 
@@ -322,10 +387,12 @@ convert_foto() { # $1=origen  -> imprime ruta salida ("" si falla)
         local out2
         out2=$(output_path "$f" "$(basename "$f")")
         cp -p "$f" "$out2"
+        embed_meta "$out2" $gp
         echo "$out2"
         return
     fi
     mv -f "$tmp" "$out"
+    embed_meta "$out" $gp
     echo "$out"
 }
 
@@ -334,39 +401,70 @@ convert_foto() { # $1=origen  -> imprime ruta salida ("" si falla)
 # ---------------------------------------------------------------------------
 n_ok=0; n_skip=0; n_err=0
 
-# Lista de archivos materializada en fichero temporal (robustez ante rutas con
-# bytes/NULs en el pipe de `find`; evita corrupción intermitente de rutas largas)
-LISTA=$(mktemp); trap 'rm -f "$LISTA"' EXIT
-find "$ORIGEN" -type f ! -path "$DESTINO/*" -print0 > "$LISTA"
+# Concurrencia para fotos: numero de CPUs lógicos disponibles.
+JOBS=$(nproc)
 
-while IFS= read -r -d '' f; do
+# Lista de archivos via readarray (robusto ante rutas con espacios/NULs y sin
+# interacción de fds entre el bucle y los subprocesos pesados -> evita la
+# corrupción intermitente de rutas largas). Los sidecars .json se EXCLUYEN:
+# no son media y solo aportan metadatos (se leen bajo demanda).
+FOTOS_TMP=$(mktemp); RESULT_TMP=$(mktemp)
+trap 'rm -f "$FOTOS_TMP" "$RESULT_TMP"' EXIT
+mapfile -d '' -t ARCHIVOS < <(find "$ORIGEN" -type f ! -path "$DESTINO/*" ! -name '*.json' -print0)
+
+# Worker de foto (se lanza por xargs en paralelo). Cada ruta va una sola vez,
+# asi que no hay duplicados en .done. Escribe OK/ERR en $RESULT_TMP para contar.
+worker_foto() { # $1=ruta_absoluta
+    local f="$1" out
+    out=$(convert_foto "$f")
+    if [ -n "$out" ]; then
+        printf '%s\t%s\n' "$f" "$out" >> "$DONE_FILE"
+        log "OK: $(basename "$f") -> $out"
+        [ "$BORRAR" -eq 1 ] && { rm -f "$f" && log "borrado original: $f"; }
+        printf 'ok\n' >> "$RESULT_TMP"
+    else
+        log "FALLÓ: $f"
+        printf 'err\n' >> "$RESULT_TMP"
+    fi
+}
+
+for f in "${ARCHIVOS[@]}"; do
     [ "${f#/}" = "$f" ] && f="/$f"          # garantizar ruta absoluta (¿quirk de read?)
     f=$(realpath -m "$f")
     [ -f "$f" ] || { n_err=$((n_err+1)); log "FALLÓ: $f (ruta no válida tras normalizar)"; continue; }
     [ "${DONE[$f]:-0}" -eq 1 ] && { n_skip=$((n_skip+1)); continue; }
     ext="${f##*.}"; ext=$(echo "$ext" | tr '[:upper:]' '[:lower:]')
-    out=""
     case "$ext" in
         mp4|mov|avi|mkv|webm|m4v|mts|m2ts|flv|wmv|3gp|mpg|mpeg|ts)
             [ "$DO_VIDEO" -eq 0 ] && continue
-            out=$(convert_video "$f") ;;
+            out=$(convert_video "$f")
+            if [ -n "$out" ]; then
+                printf '%s\t%s\n' "$f" "$out" >> "$DONE_FILE"
+                DONE["$f"]=1
+                n_ok=$((n_ok+1))
+                log "OK: $(basename "$f") -> $out"
+                [ "$BORRAR" -eq 1 ] && { rm -f "$f" && log "borrado original: $f"; }
+            else
+                n_err=$((n_err+1))
+                log "FALLÓ: $f"
+            fi ;;
         jpg|jpeg)
             [ "$DO_FOTOS" -eq 0 ] && continue
-            out=$(convert_foto "$f") ;;
+            printf '%s\0' "$f" >> "$FOTOS_TMP" ;;
         *) continue ;;   # otros tipos no se tocan
     esac
-    if [ -n "$out" ]; then
-        # Marcar como hecho DESPUÉS de validar
-        printf '%s\t%s\n' "$f" "$out" >> "$DONE_FILE"
-        DONE["$f"]=1
-        n_ok=$((n_ok+1))
-        log "OK: $(basename "$f") -> $out"
-        [ "$BORRAR" -eq 1 ] && { rm -f "$f" && log "borrado original: $f"; }
-    else
-        n_err=$((n_err+1))
-        log "FALLÓ: $f"
-    fi
-done < "$LISTA"
+done
+
+# Fotos en paralelo. Se exportan funciones y variables a los sub-shells (bash -c).
+if [ "$DO_FOTOS" -eq 1 ] && [ -s "$FOTOS_TMP" ]; then
+    export -f worker_foto convert_foto json_gp_meta embed_meta exif_in \
+        output_path unique_name get_file_date dims_of copy_meta_foto log
+    export ENC JXL_IMG CALIDAD_FOTO MES ORIGEN DESTINO LOG DONE_FILE BORRAR \
+        RESULT_TMP
+    xargs -0 -n1 -P "$JOBS" bash -c 'worker_foto "$1"' _ < "$FOTOS_TMP"
+    n_ok=$((n_ok + $(grep -c '^ok$' "$RESULT_TMP")))
+    n_err=$((n_err + $(grep -c '^err$' "$RESULT_TMP")))
+fi
 
 log "fin: ok=$n_ok omitidos=$n_skip errores=$n_err"
 exit 0

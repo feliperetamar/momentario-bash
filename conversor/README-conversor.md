@@ -3,11 +3,26 @@
 Conversor por lotes que optimiza **vídeos** (H.264 CRF28 + audio −14 LUFS) y
 **fotos** (jpegli) sin tocar los originales, **reanudable** y con metadatos/orientación intactos.
 
+## Rendimiento (paralelismo)
+Las **fotos se convierten en paralelo** (`nproc` CPUs lógicos, sin configuración),
+porque son CPU-ligeras y su coste está dominado por la latencia de `podman run`.
+Los **vídeos se procesan en secuencial** (libx264 ya es multihilo y satura la CPU;
+paralelizarlos no acelera). En un i7 de 8 hilos, 40 fotos tardaron ~9.5 s en vez de
+~25 s de CPU (factor ≈2.7).
+
 ## Requisitos
-- `ffmpeg`, `ffprobe` (vídeos)
-- `exiftool`, `djpeg`, `cjpeg` (libjpeg-turbo-progs)
-- `podman` (opcional, para jpegli) — si no existe la imagen `localhost/local/cjpegli`,
-  el script la construye con `cjpegli.Dockerfile` (/* a la altura de este script */).
+- `podman`. Todo el pipeline (jpegli, djpeg/cjpeg, ffmpeg, exiftool, jq) vive
+  **dentro del contenedor** `localhost/local/cjpegli`, que el script construye con
+  `cjpegli.Dockerfile` si no existe.
+
+## Metadatos de Google Photos (sidecars `.supplemental-metadata.json`)
+Al descargar de Google Photos, cada foto/vídeo va acompañado de un sidecar JSON
+con `photoTakenTime` (fecha de captura) y `geoData` (GPS). El conversor lo usa para:
+- **Colocarlo en la carpeta correcta** con `--mes` (una foto sin EXIF ya no acaba
+  en la carpeta de la fecha de descarga).
+- **Incrustar fecha de captura y GPS** en el fichero de destino si el propio
+  archivo no los tiene (el EXIF del archivo prevalece sobre el sidecar; este solo
+  rellena huecos). Aplica a fotos y vídeos, con la zona horaria local del sistema.
 
 ## Uso
 ```bash
