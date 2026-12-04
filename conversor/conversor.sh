@@ -218,7 +218,10 @@ convert_video() { # $1=origen  -> imprime ruta salida ("" si falla)
         ml=$(printf '%s' "$m"|grep -oE '"input_lra" *: *"[^"]*"'|sed -E 's/.*: *"([^"]*)".*/\1/')
         mth=$(printf '%s' "$m"|grep -oE '"input_thresh" *: *"[^"]*"'|sed -E 's/.*: *"([^"]*)".*/\1/')
         of=$(printf '%s' "$m"|grep -oE '"target_offset" *: *"[^"]*"'|sed -E 's/.*: *"([^"]*)".*/\1/')
-        [ -n "$mi" ] && [ -n "$mt" ] && loud="$loud:measured_I=$mi:measured_TP=$mt:measured_LRA=$ml:measured_thresh=$mth:offset=$of:linear=true"
+        # Silencio absoluto: input_i=-inf -> no usar valores medidos (fallaría "linear=true")
+        if [ -n "$mi" ] && [ -n "$mt" ] && [ "$mi" != "-inf" ]; then
+            loud="$loud:measured_I=$mi:measured_TP=$mt:measured_LRA=$ml:measured_thresh=$mth:offset=$of:linear=true"
+        fi
     fi
 
     local vf="scale=min(iw\,1920):min(ih\,1920):force_original_aspect_ratio=decrease:flags=lanczos"
@@ -267,28 +270,38 @@ convert_foto() { # $1=origen  -> imprime ruta salida ("" si falla)
 
     local enc_ok=0
     # 1) jpegli (contenedor o binario)
-    if [ "$ENC" = "podman" ] || [ "$ENC" = "host" ]; then
+    if [ "$ENC" = "podman" ]; then
+        # Pipeline completo en el contenedor: djpeg (PPM) -> cjpegli -> cjpeg -> ffmpeg
+        cp -p "$f" "$work/in.jpg"
+        podman run --rm --user root -v "$work:/m:Z" "$JXL_IMG" sh -c \
+            "djpeg -ppm /m/in.jpg > /m/in.ppm 2>/dev/null && \
+               cjpegli --quality $CALIDAD_FOTO /m/in.ppm /m/out.jpg 2>/dev/null; \
+             [ -s /m/out.jpg ] || djpeg -ppm /m/in.jpg 2>/dev/null | cjpeg -quality $CALIDAD_FOTO -optimize > /m/out.jpg 2>/dev/null; \
+             [ -s /m/out.jpg ] || ffmpeg -hide_banner -loglevel error -noautorotate -i /m/in.jpg -q:v 3 -y /m/out.jpg 2>/dev/null" \
+            >/dev/null 2>&1 && [ -s "$tmp" ] && enc_ok=1
+    elif [ "$ENC" = "host" ]; then
         if djpeg -ppm "$f" > "$ppm" 2>/dev/null; then
-            if [ "$ENC" = "host" ]; then
-                cjpegli --quality "$CALIDAD_FOTO" "$ppm" "$tmp" >/dev/null 2>&1 && enc_ok=1
-            else
-                podman run --rm --user root -v "$work:/m:Z" "$JXL_IMG" \
-                    cjpegli --quality "$CALIDAD_FOTO" /m/in.ppm /m/out.jpg >/dev/null 2>&1 && enc_ok=1
-            fi
-            [ -s "$tmp" ] || enc_ok=0
+            cjpegli --quality "$CALIDAD_FOTO" "$ppm" "$tmp" >/dev/null 2>&1 && enc_ok=1
+        fi
+        [ -s "$tmp" ] || enc_ok=0
+        # 2) fallback libjpeg-turbo (cjpeg)
+        if [ "$enc_ok" -eq 0 ] && command -v cjpeg >/dev/null 2>&1; then
+            djpeg -ppm "$f" 2>/dev/null | cjpeg -quality "$CALIDAD_FOTO" -optimize > "$tmp" 2>/dev/null \
+                && [ -s "$tmp" ] && enc_ok=1
         fi
     fi
-    # 2) fallback libjpeg-turbo (cjpeg)
-    if [ "$enc_ok" -eq 0 ] && command -v cjpeg >/dev/null 2>&1; then
-        djpeg -ppm "$f" 2>/dev/null | cjpeg -quality "$CALIDAD_FOTO" -optimize > "$tmp" 2>/dev/null \
-            && [ -s "$tmp" ] && enc_ok=1
-    fi
-    # 3) fallback ffmpeg (siempre disponible; se usa si no hay jpegli ni cjpeg)
+    # 3) fallback ffmpeg (sin autorotación: la orientación se conserva via EXIF)
     if [ "$enc_ok" -eq 0 ]; then
         local qv=3; [ "$CALIDAD_FOTO" -ge 92 ] && qv=2
         [ "$CALIDAD_FOTO" -le 84 ] && qv=4; [ "$CALIDAD_FOTO" -le 76 ] && qv=5
-        ffmpeg -hide_banner -loglevel error -nostdin -i "$f" -q:v "$qv" -y "$tmp" 2>/dev/null \
-            && [ -s "$tmp" ] && enc_ok=1
+        if [ "$ENC" = "podman" ]; then
+            podman run --rm --user root -v "$work:/m:Z" "$JXL_IMG" \
+                ffmpeg -hide_banner -loglevel error -noautorotate -i /m/in.jpg -q:v "$qv" -y /m/out.jpg \
+                >/dev/null 2>&1 && [ -s "$tmp" ] && enc_ok=1
+        elif command -v ffmpeg >/dev/null 2>&1; then
+            ffmpeg -hide_banner -loglevel error -noautorotate -i "$f" -q:v "$qv" -y "$tmp" 2>/dev/null \
+                && [ -s "$tmp" ] && enc_ok=1
+        fi
     fi
     [ "$enc_ok" -eq 0 ] && { echo "[$(date '+%Y-%m-%d %H:%M:%S')] ERROR codificando foto $(basename "$f") (sin jpegli ni cjpeg ni ffmpeg)" >> "$LOG"; return 1; }
 
@@ -300,6 +313,18 @@ convert_foto() { # $1=origen  -> imprime ruta salida ("" si falla)
         echo "[$(date '+%Y-%m-%d %H:%M:%S')] ERROR: foto '$(basename "$f")' no válida o resolución cambiada ($fdim != $tdim)" >> "$LOG"
         return 1
     fi
+    # Garantía: si el convertido NO es más pequeño, se conserva el original tal cual
+    local ob nb
+    ob=$(stat -c %s "$f"); nb=$(stat -c %s "$tmp")
+    if [ "$nb" -ge "$ob" ]; then
+        rm -f "$tmp"
+        echo "[$(date '+%Y-%m-%d %H:%M:%S')] sin mejora en $(basename "$f") ($ob -> $nb bytes): se copia el original sin recodificar." >> "$LOG"
+        local out2
+        out2=$(output_path "$f" "$(basename "$f")")
+        cp -p "$f" "$out2"
+        echo "$out2"
+        return
+    fi
     mv -f "$tmp" "$out"
     echo "$out"
 }
@@ -309,9 +334,15 @@ convert_foto() { # $1=origen  -> imprime ruta salida ("" si falla)
 # ---------------------------------------------------------------------------
 n_ok=0; n_skip=0; n_err=0
 
+# Lista de archivos materializada en fichero temporal (robustez ante rutas con
+# bytes/NULs en el pipe de `find`; evita corrupción intermitente de rutas largas)
+LISTA=$(mktemp); trap 'rm -f "$LISTA"' EXIT
+find "$ORIGEN" -type f ! -path "$DESTINO/*" -print0 > "$LISTA"
+
 while IFS= read -r -d '' f; do
     [ "${f#/}" = "$f" ] && f="/$f"          # garantizar ruta absoluta (¿quirk de read?)
     f=$(realpath -m "$f")
+    [ -f "$f" ] || { n_err=$((n_err+1)); log "FALLÓ: $f (ruta no válida tras normalizar)"; continue; }
     [ "${DONE[$f]:-0}" -eq 1 ] && { n_skip=$((n_skip+1)); continue; }
     ext="${f##*.}"; ext=$(echo "$ext" | tr '[:upper:]' '[:lower:]')
     out=""
@@ -335,7 +366,7 @@ while IFS= read -r -d '' f; do
         n_err=$((n_err+1))
         log "FALLÓ: $f"
     fi
-done < <(find "$ORIGEN" -type f ! -path "$DESTINO/*" -print0)
+done < "$LISTA"
 
 log "fin: ok=$n_ok omitidos=$n_skip errores=$n_err"
 exit 0

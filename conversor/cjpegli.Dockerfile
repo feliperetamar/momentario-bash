@@ -1,5 +1,8 @@
 # ---------------------------------------------------------------
-# jpegli contenerizado: compila cjpegli (libjxl) en Debian bookworm
+# Imagen de conversión autocontenida para conversor.sh:
+#   cjpegli (libjxl) + djpeg/cjpeg (libjpeg-turbo) + ffmpeg/ffprobe
+# Todo el pipeline de fotos/vídeo puede ejecutarse dentro del contenedor
+# sin depender de herramientas del sistema host.
 # Uso posterior:
 #   podman build -t local/cjpegli /tmp/opencode/jxl-build
 #   podman run --rm -v SRCDIR:/w/i:ro -v OUTDIR:/w/o -w /w local/cjpegli \
@@ -10,6 +13,7 @@ FROM debian:bookworm-slim
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y \
       build-essential cmake ninja-build git pkg-config \
       libbrotli-dev liblcms2-dev zlib1g-dev libpng-dev \
+      libjpeg-turbo-progs ffmpeg \
     && rm -rf /var/lib/apt/lists/*
 
 # libjxl (incluye el encoder jpegli/cjpegli); submodules para highway/brotli
